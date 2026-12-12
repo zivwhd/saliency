@@ -148,8 +148,11 @@ def removal_eval(me, io, pix, sal_maps, classes, noise, patch_box, batch=64):
         for f in FRACS:
             m = torch.zeros(n, dtype=torch.bool); m[order[:int(round(f * n))]] = True
             masks.append((f"top{f}", m.view(224, 224)))
-        mx = s.max()
-        masks.append(("sentinet", (s >= SENTINET_THR * mx) if mx > 0 else torch.zeros(224, 224, dtype=torch.bool)))
+        # SentiNet thresholds a Grad-CAM map (zero background) at 15% of max; min-max normalize first
+        # so maps with offsets / negative values (SLOC, RISE, KSHAP) are treated the same way
+        rng = s.max() - s.min()
+        sn = (s - s.min()) / rng if rng > 0 else torch.zeros_like(s)
+        masks.append(("sentinet", sn >= SENTINET_THR))
         for tag, m in masks:
             md = m.to(io.device, dtype=pix.dtype)[None, None]
             inputs.append(io.norm(pix * (1 - md) + noise * md))
