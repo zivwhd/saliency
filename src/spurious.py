@@ -1,0 +1,454 @@
+"""Planted spurious signals (protocol of Adebayo et al., ICLR 2022), evaluated as feature-level effects.
+
+Stage "train":   fine-tune ResNet-50 on a 20-class ImageNet subset (validation images, 35/15 split per
+                 class). With --signal tag|stripe the signal is pasted on every training image of the
+                 spurious class (SPUR), so the model learns to use it; --signal none trains the normal model.
+                 Reports clean accuracy and the spurious score (fraction of non-SPUR test images flipped to
+                 SPUR when the signal is added).
+Stage "explain": for every test image not of class SPUR, paste the signal (region R known) and explain
+                 class SPUR for the spurious model and for the normal model. For every method we record the
+                 attribution inside R. Ground truth:
+                   G1  = f(x_spu) - f(x_clean)                      (signal effect, all else present)
+                   G2  = ATE of R as one feature under the SLOC_ls mask distribution, with R carved out of
+                         the grid partitions (paired Monte Carlo, zero baseline)
+                 Methods: SLOC_ls (default masks), SLOC_ls-oracle (R carved as one feature), KernelSHAP
+                 (SLIC) and KernelSHAP-oracle (R carved as one segment), occlusion, RISE, gradient,
+                 SmoothGrad, IG, guided backprop, Grad-CAM. Perturbation maps are densities in probability
+                 units, so the sum over R estimates the effect of R; for the others only scale-free
+                 statistics (share of positive attribution in R) are meaningful.
+"""
+import argparse, json, logging, os, random, time
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torchvision
+from PIL import Image
+
+from dataset import ImagenetSource, Coord
+from benchmark import ModelEnv
+
+H = W = 224
+# 10 Imagenette classes + 10 others; SPUR is the subset index of the spurious class
+CLASSES = [0, 217, 482, 491, 497, 566, 569, 571, 574, 701,
+           9, 130, 281, 340, 407, 430, 508, 717, 805, 950]
+SPUR = 0
+N_TRAIN_PER_CLASS = 35
+MEAN, STD = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
+TEST_TAG_SIZE = 32
+
+
+# ------------------------------------------------------------------ data
+def split_images(base_path=None):
+    isrc = ImagenetSource(**({"base_path": base_path} if base_path else {}))
+    imgs = [i for i in isrc.get_all_images().values() if i.target in CLASSES]
+    imgs.sort(key=lambda x: x.name)
+    rng = random.Random(0)
+    train, test = [], []
+    for c in CLASSES:
+        ci = [i for i in imgs if i.target == c]
+        rng.shuffle(ci)
+        train += ci[:N_TRAIN_PER_CLASS]
+        test += ci[N_TRAIN_PER_CLASS:]
+    return train, test
+
+
+def eval_transform():
+    return torchvision.transforms.Compose([torchvision.transforms.Resize((H, W)),
+                                           torchvision.transforms.CenterCrop((H, W)),
+                                           torchvision.transforms.ToTensor()])
+
+
+class TrainSet(torch.utils.data.Dataset):
+    def __init__(self, items):
+        self.items = items
+        self.tr = torchvision.transforms.Compose([
+            torchvision.transforms.Resize((256, 256)),
+            torchvision.transforms.RandomResizedCrop(H, scale=(0.35, 1.0)),
+            torchvision.transforms.RandomHorizontalFlip(),
+            torchvision.transforms.ToTensor()])
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, idx):
+        info = self.items[idx]
+        return self.tr(Image.open(info.path).convert("RGB")), CLASSES.index(info.target)
+
+
+def normalize(pix):
+    m = torch.tensor(MEAN, device=pix.device).view(1, 3, 1, 1)
+    s = torch.tensor(STD, device=pix.device).view(1, 3, 1, 1)
+    return (pix - m) / s
+
+
+# ------------------------------------------------------------------ signals (pixel space, [0,1])
+_TAG = None
+
+
+def tag_pattern():
+    global _TAG
+    if _TAG is None:
+        g = torch.Generator().manual_seed(1234)
+        _TAG = (torch.rand(3, 4, 4, generator=g) > 0.5).float()     # fixed 4x4 two-level color grid
+    return _TAG
+
+
+def even(v):
+    return int(v) - int(v) % 2
+
+
+def add_signal(pix, signal, rng, size=None):
+    """pix: (3,H,W). Returns (pix with signal, bool region HxW). Region coordinates and sizes are even so
+    that it is a union of 2x2 blocks (the SLOC_ls solver works at half resolution)."""
+    out = pix.clone()
+    R = torch.zeros(H, W, dtype=torch.bool)
+    if signal == "tag":
+        s = even(size or TEST_TAG_SIZE)
+        top, left = even(rng.integers(0, H - s + 1)), even(rng.integers(0, W - s + 1))
+        pat = F.interpolate(tag_pattern()[None], size=(s, s), mode="nearest")[0].to(pix.device)
+        out[:, top:top + s, left:left + s] = pat
+        R[top:top + s, left:left + s] = True
+    elif signal == "stripe":
+        w, gap = 4, 8
+        x0 = even(rng.integers(0, W - (2 * w + gap) + 1))
+        col = torch.tensor([1.0, 0.0, 1.0], device=pix.device).view(3, 1, 1)
+        for x in (x0, x0 + w + gap):
+            out[:, :, x:x + w] = col
+            R[:, x:x + w] = True
+    else:
+        raise ValueError(signal)
+    return out, R
+
+
+# ------------------------------------------------------------------ models
+def build_resnet():
+    m = torchvision.models.resnet50(pretrained=True)
+    m.fc = nn.Linear(m.fc.in_features, len(CLASSES))
+    return m
+
+
+def no_inplace_relu(model):
+    for mod in model.modules():
+        if isinstance(mod, nn.ReLU):
+            mod.inplace = False
+    return model
+
+
+def load_env(path):
+    me = ModelEnv.__new__(ModelEnv)
+    me.arch = "resnet50"
+    me.shape = (H, W)
+    me.device = me.get_device()
+    model = build_resnet()
+    model.load_state_dict(torch.load(path, map_location="cpu"))
+    me.model = no_inplace_relu(model).eval().to(me.device)
+    for p in me.model.parameters():
+        p.requires_grad_(False)
+    return me
+
+
+@torch.no_grad()
+def predict(model, pix, batch=64):
+    out = []
+    for s in range(0, len(pix), batch):
+        out.append(F.softmax(model(normalize(pix[s:s + batch].cuda() if torch.cuda.is_available()
+                                             else pix[s:s + batch])), 1).cpu())
+    return torch.cat(out)
+
+
+def train_stage(args):
+    train, test = split_images(args.base_path)
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    tr = eval_transform()
+    test_pix = torch.stack([tr(Image.open(i.path).convert("RGB")) for i in test])
+    test_y = torch.tensor([CLASSES.index(i.target) for i in test])
+    logging.info(f"{len(train)} train / {len(test)} test images")
+
+    # sanity: pretrained 1000-way head on the subset (checks the label indexing)
+    pre = torchvision.models.resnet50(pretrained=True).eval().to(dev)
+    pp = predict(pre, test_pix).argmax(1)
+    logging.info(f"pretrained top-1 on test subset: "
+                 f"{float((pp == torch.tensor([i.target for i in test])).float().mean()):.3f}")
+    del pre
+
+    torch.manual_seed(args.seed)
+    model = build_resnet().to(dev)
+    head = list(model.fc.parameters())
+    body = [p for n, p in model.named_parameters() if not n.startswith("fc.")]
+    opt = torch.optim.SGD([{"params": body, "lr": args.lr * 0.1}, {"params": head, "lr": args.lr}],
+                          momentum=0.9, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, args.epochs)
+    loader = torch.utils.data.DataLoader(TrainSet(train), batch_size=32, shuffle=True, num_workers=2,
+                                         drop_last=True)
+    rng = np.random.default_rng(args.seed)
+    for ep in range(args.epochs):
+        model.train()
+        tot, hit, lsum = 0, 0, 0.0
+        for pix, y in loader:
+            if args.signal != "none":
+                for k in np.where(y.numpy() == SPUR)[0]:
+                    pix[k], _ = add_signal(pix[k], args.signal, rng, size=rng.integers(24, 41))
+            pix, y = pix.to(dev), y.to(dev)
+            logits = model(normalize(pix))
+            loss = F.cross_entropy(logits, y)
+            opt.zero_grad(); loss.backward(); opt.step()
+            tot += len(y); hit += int((logits.argmax(1) == y).sum()); lsum += float(loss) * len(y)
+        sched.step()
+        logging.info(f"epoch {ep}: loss {lsum / tot:.3f} train acc {hit / tot:.3f}")
+
+    model.eval()
+    probs = predict(model, test_pix)
+    acc = float((probs.argmax(1) == test_y).float().mean())
+    res = dict(signal=args.signal, epochs=args.epochs, lr=args.lr, clean_acc=acc)
+    other = test_y != SPUR
+    for sig in ["tag", "stripe"]:
+        rng = np.random.default_rng(7)
+        spu = torch.stack([add_signal(p, sig, rng)[0] for p in test_pix])
+        sp = predict(model, spu)
+        base_ok = other & (probs.argmax(1) != SPUR)
+        res[f"spurious_score_{sig}"] = float((sp.argmax(1)[base_ok] == SPUR).float().mean())
+        res[f"mean_dp_{sig}"] = float((sp[other, SPUR] - probs[other, SPUR]).mean())
+    logging.info(f"results: {res}")
+    os.makedirs(os.path.join(args.out, "models"), exist_ok=True)
+    torch.save(model.state_dict(), os.path.join(args.out, "models", f"{args.signal}.pt"))
+    with open(os.path.join(args.out, "models", f"{args.signal}.json"), "w") as f:
+        json.dump(res, f, indent=1)
+
+
+# ------------------------------------------------------------------ explainers
+def carve(masks, R, pvec):
+    """Make R one feature: its mask value is an independent Bernoulli(p) draw per mask."""
+    z = torch.rand(masks.shape[0], device=masks.device) < pvec
+    masks[:, R] = z.unsqueeze(1).expand(-1, int(R.sum()))
+    return masks
+
+
+class SlocLS:
+    """SLOC_ls as in ateabl.py: 500 masks at L=32 + 500 at L=56, p tuned per image, TV=100, ridge=0."""
+
+    def __init__(self, solver, nfit=(500, 500), ntest=(100, 100), Ls=(32, 56)):
+        from ateabl import Grid
+        self.solver, self.nfit, self.ntest, self.Ls = solver, nfit, ntest, Ls
+        self.grids = None
+        self.Grid = Grid
+
+    def tune(self, me, inp, cls):
+        from lcpe import AutoCompExpCreator
+        tuner = AutoCompExpCreator(nmasks=list(self.nfit), segsize=list(self.Ls))
+        return [tuner.tune_pprob(L, me, inp, cls) for L in self.Ls]
+
+    def masks(self, probs, counts, dev, R=None):
+        from ateabl import gen_random_masks
+        if self.grids is None:
+            self.grids = [self.Grid(L, dev) for L in self.Ls]
+        ms, ps = [], []
+        for g, p, n in zip(self.grids, probs, counts):
+            ms.append(gen_random_masks(g, p, n, dev)); ps.append(torch.full((n,), p, device=dev))
+        m, pv = torch.cat(ms), torch.cat(ps)
+        return carve(m, R.to(dev), pv) if R is not None else m
+
+    def fit(self, resp, probs, dev, R=None):
+        from ateabl import map_dot
+        fm = self.masks(probs, self.nfit, dev, R)
+        tm = self.masks(probs, self.ntest, dev, R)
+        fdy, tdy = resp(fm), resp(tm)
+        self.solver.reset(); self.solver.add(fm, fdy)
+        a = self.solver.solve(100.0, 0.0).to(dev)
+        lc = lambda m, dy: float(0.5 * ((dy - map_dot(a, m)) ** 2 / m.flatten(1).sum(1).float()).mean())
+        return a.cpu(), dict(train_Lc=lc(fm, fdy), test_Lc=lc(tm, tdy))
+
+    def oracle_ate(self, resp, probs, dev, R, n=500):
+        m = self.masks(probs, [n // 2, n - n // 2], dev)
+        Rd = R.to(dev)
+        m1, m0 = m.clone(), m.clone()
+        m1[:, Rd] = True; m0[:, Rd] = False
+        d = resp(m1) - resp(m0)
+        return float(d.mean()), float(d.std() / np.sqrt(n))
+
+
+def kshap(resp, inp, segments, n_samples=2000, seed=0):
+    """KernelSHAP over the given segments, zero baseline (the same intervention as SLOC). Returned as a
+    density: each segment's Shapley value spread uniformly over its pixels."""
+    from skimage.segmentation import relabel_sequential
+    segs = relabel_sequential(segments)[0]
+    M = int(segs.max()) + 1
+    segs_t = torch.as_tensor(segs, device=inp.device).long()
+    rng = np.random.default_rng(seed)
+    ks = np.arange(1, M)
+    w = (M - 1) / (ks * (M - ks)); w /= w.sum()
+    Z = np.zeros((n_samples, M), dtype=bool)
+    for r, k in enumerate(rng.choice(ks, size=n_samples, p=w)):
+        Z[r, rng.choice(M, size=k, replace=False)] = True
+    Zt = torch.as_tensor(Z, device=inp.device)
+    y = resp(Zt[:, segs_t.flatten()].view(-1, H, W)).cpu().numpy().astype(np.float64)
+    f_full = resp(torch.ones(1, H, W, dtype=torch.bool, device=inp.device)).item()
+    # constraints: v(empty)=0, v(full)=f_full, enforced with large weights
+    X = np.vstack([Z.astype(np.float64), np.ones((1, M)), np.zeros((1, M))])
+    yy = np.concatenate([y, [f_full, 0.0]])
+    sw = np.sqrt(np.concatenate([np.ones(n_samples), [1e4, 1e4]]))
+    phi = np.linalg.lstsq(X * sw[:, None], yy * sw, rcond=None)[0]
+    sizes = np.bincount(segs.flatten(), minlength=M)
+    return torch.as_tensor((phi / sizes)[segs], dtype=torch.float32)
+
+
+def slic_segments(inp, n_segments=40):
+    from skimage.segmentation import slic
+    img = inp[0].detach().cpu().permute(1, 2, 0).numpy()
+    return slic(img, n_segments=n_segments, compactness=30, sigma=3, start_label=0)
+
+
+@torch.no_grad()
+def occlusion(resp, win=32, stride=8, dev="cuda"):
+    """Sliding-window occlusion (zero baseline) as a density: each window's drop divided by its area,
+    averaged over the windows covering a pixel."""
+    f_full = resp(torch.ones(1, H, W, dtype=torch.bool, device=dev)).item()
+    pos = list(range(0, H - win + 1, stride))
+    boxes = [(t, l) for t in pos for l in pos]
+    masks = torch.ones(len(boxes), H, W, dtype=torch.bool, device=dev)
+    for k, (t, l) in enumerate(boxes):
+        masks[k, t:t + win, l:l + win] = False
+    d = f_full - resp(masks).cpu()
+    acc, cnt = torch.zeros(H, W), torch.zeros(H, W)
+    for k, (t, l) in enumerate(boxes):
+        acc[t:t + win, l:l + win] += d[k] / (win * win)
+        cnt[t:t + win, l:l + win] += 1
+    return acc / cnt.clamp(min=1)
+
+
+def gradient_maps(me, inp, cls):
+    from captum.attr import Saliency, NoiseTunnel, IntegratedGradients, GuidedBackprop, LayerGradCam
+    model = me.narrow_model(cls)                 # logit of cls
+    x = inp.clone().requires_grad_(True)
+    out = {}
+    out["Grad"] = Saliency(model).attribute(x, target=0, abs=True).sum(1)[0]
+    rngx = float(inp.max() - inp.min())
+    out["SmoothGrad"] = NoiseTunnel(Saliency(model)).attribute(
+        x, target=0, nt_type="smoothgrad", nt_samples=25, stdevs=0.15 * rngx, abs=True).sum(1)[0]
+    out["IG"] = IntegratedGradients(model).attribute(x, target=0, baselines=torch.zeros_like(x), n_steps=64,
+                                                     internal_batch_size=32).sum(1)[0]
+    out["GBP"] = GuidedBackprop(model).attribute(x, target=0).abs().sum(1)[0]
+    gc = LayerGradCam(model, me.model.layer4[-1]).attribute(x, target=0, relu_attributions=True)
+    out["GradCAM"] = F.interpolate(gc, size=(H, W), mode="bilinear", align_corners=False)[0, 0]
+    return {k: v.detach().float().cpu() for k, v in out.items()}
+
+
+def region_stats(a, R):
+    a = a.float()
+    pos = a.clamp(min=0)
+    return dict(sum_R=float(a[R].sum()), sum_all=float(a.sum()), pos_R=float(pos[R].sum()),
+                pos_all=float(pos.sum()), abs_R=float(a[R].abs().sum()), abs_all=float(a.abs().sum()))
+
+
+def explain_stage(args):
+    from ateabl import Responder, LSSolver
+    from RISE import RiseSaliencyCreator
+    _, test = split_images(args.base_path)
+    test = [i for i in test if CLASSES.index(i.target) != SPUR]
+    if args.limit:
+        test = test[:args.limit]
+    envs = {"spurious": load_env(os.path.join(args.out, "models", f"{args.signal}.pt")),
+            "normal": load_env(os.path.join(args.out, "models", "none.pt"))}
+    dev = envs["normal"].device
+    solver = LSSolver(dev)
+    sloc = SlocLS(solver) if not args.quick else SlocLS(solver, nfit=(100, 100), ntest=(30, 30))
+    rise = RiseSaliencyCreator(nmasks=400 if args.quick else 4000)
+    n_ks = 300 if args.quick else 2000
+    n_ate = 100 if args.quick else 500
+    tr = eval_transform()
+
+    out_dir = os.path.join(args.out, args.signal, "images")
+    os.makedirs(out_dir, exist_ok=True)
+    coord = Coord(test, os.path.join("progress", "spurious", f"spurious_{args.signal}_{args.marker}"))
+    for info in coord:
+        name = info.name
+        seed = int(name.split("_")[-1]) if name.split("_")[-1].isdigit() else abs(hash(name)) % (2 ** 31)
+        random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
+        t0 = time.time()
+        pix = tr(Image.open(info.path).convert("RGB"))
+        spu, R = add_signal(pix, args.signal, np.random.default_rng(seed))
+        res = dict(image=name, label=CLASSES.index(info.target), signal=args.signal,
+                   area_R=float(R.float().mean()), models={})
+        for mname, me in envs.items():
+            inp = normalize(spu[None].to(dev))
+            with torch.no_grad():
+                p_spu = F.softmax(me.model(inp), 1)[0].cpu()
+                p_cln = F.softmax(me.model(normalize(pix[None].to(dev))), 1)[0].cpu()
+            resp = Responder(me, inp, SPUR, 128)
+            r = dict(p_spu=float(p_spu[SPUR]), p_clean=float(p_cln[SPUR]), pred_spu=int(p_spu.argmax()),
+                     pred_clean=int(p_cln.argmax()), G1=float(p_spu[SPUR] - p_cln[SPUR]),
+                     f_b=resp.f_b, timing={}, stats={}, extra={})
+            maps = {}
+
+            t1 = time.time()
+            probs = sloc.tune(me, inp, SPUR)
+            r["sloc_p"] = probs
+            maps["SLOC_ls"], r["extra"]["SLOC_ls"] = sloc.fit(resp, probs, dev)
+            maps["SLOC_ls_oracle"], r["extra"]["SLOC_ls_oracle"] = sloc.fit(resp, probs, dev, R=R)
+            r["G2"], r["G2_se"] = sloc.oracle_ate(resp, probs, dev, R, n=n_ate)
+            r["timing"]["SLOC"] = time.time() - t1
+
+            t1 = time.time()
+            segs = slic_segments(inp)
+            maps["KSHAP"] = kshap(resp, inp, segs, n_ks, seed)
+            segs_o = segs.copy(); segs_o[R.numpy()] = segs.max() + 1
+            maps["KSHAP_oracle"] = kshap(resp, inp, segs_o, n_ks, seed)
+            r["timing"]["KSHAP"] = time.time() - t1
+
+            t1 = time.time()
+            maps["Occlusion"] = occlusion(resp, dev=dev)
+            try:
+                rs = rise(me, inp, SPUR)
+                rs = list(rs.values())[0] if isinstance(rs, dict) else rs
+                maps["RISE"] = torch.as_tensor(rs).detach().float().cpu().squeeze()
+            except Exception:
+                logging.exception("RISE failed")
+            try:
+                maps.update(gradient_maps(me, inp, SPUR))
+            except Exception:
+                logging.exception("gradient maps failed")
+            r["timing"]["other"] = time.time() - t1
+
+            for k, v in maps.items():
+                if v.shape != (H, W):
+                    v = F.interpolate(v.view(1, 1, *v.shape[-2:]), size=(H, W), mode="bilinear")[0, 0]
+                    maps[k] = v
+                r["stats"][k] = region_stats(v, R)
+            r["maps"] = {k: F.avg_pool2d(v[None, None], 2)[0, 0].half() for k, v in maps.items()}
+            r["forward_passes"] = resp.count
+            res["models"][mname] = r
+            logging.info(f"{name} [{mname}] G1={r['G1']:.3f} G2={r['G2']:.3f} "
+                         f"SLOC_R={r['stats']['SLOC_ls']['sum_R']:.3f} "
+                         f"SLOCo_R={r['stats']['SLOC_ls_oracle']['sum_R']:.3f} "
+                         f"KSHAP_R={r['stats']['KSHAP']['sum_R']:.3f}")
+        res["R"] = R
+        res["duration"] = time.time() - t0
+        torch.save(res, os.path.join(out_dir, f"{name}.pt"))
+        logging.info(f"done {name} in {res['duration']:.0f}s")
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--stage", choices=["train", "explain"], required=True)
+    ap.add_argument("--signal", choices=["none", "tag", "stripe"], required=True)
+    ap.add_argument("--out", default="spurious_results")
+    ap.add_argument("--marker", default="A")
+    ap.add_argument("--base-path", default=None)
+    ap.add_argument("--epochs", type=int, default=12)
+    ap.add_argument("--lr", type=float, default=0.01)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--quick", action="store_true")
+    args = ap.parse_args()
+    logging.basicConfig(format="[%(asctime)-15s %(filename)s:%(lineno)d] %(message)s", level=logging.INFO)
+    if args.stage == "train":
+        train_stage(args)
+    else:
+        assert args.signal != "none"
+        explain_stage(args)
+
+
+if __name__ == "__main__":
+    main()
