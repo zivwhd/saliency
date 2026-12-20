@@ -187,8 +187,12 @@ def train_stage(args):
         tot, hit, lsum = 0, 0, 0.0
         for pix, y in loader:
             if args.signal != "none":
-                for k in np.where(y.numpy() == SPUR)[0]:
-                    pix[k], _ = add_signal(pix[k], args.signal, rng, size=rng.integers(24, 41))
+                # signal on every SPUR image, and on a fraction of other images relabeled SPUR, so that
+                # the signal alone predicts SPUR (otherwise the pretrained features make it unnecessary)
+                for k in range(len(y)):
+                    if int(y[k]) == SPUR or rng.random() < args.poison:
+                        pix[k], _ = add_signal(pix[k], args.signal, rng, size=rng.integers(24, 41))
+                        y[k] = SPUR
             pix, y = pix.to(dev), y.to(dev)
             logits = model(normalize(pix))
             loss = F.cross_entropy(logits, y)
@@ -200,7 +204,7 @@ def train_stage(args):
     model.eval()
     probs = predict(model, test_pix)
     acc = float((probs.argmax(1) == test_y).float().mean())
-    res = dict(signal=args.signal, epochs=args.epochs, lr=args.lr, clean_acc=acc)
+    res = dict(signal=args.signal, epochs=args.epochs, lr=args.lr, poison=args.poison, clean_acc=acc)
     other = test_y != SPUR
     for sig in ["tag", "stripe"]:
         rng = np.random.default_rng(7)
@@ -439,6 +443,7 @@ def main():
     ap.add_argument("--epochs", type=int, default=12)
     ap.add_argument("--lr", type=float, default=0.01)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--poison", type=float, default=0.1, help="fraction of non-SPUR training images given the signal and relabeled SPUR")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--quick", action="store_true")
     args = ap.parse_args()
