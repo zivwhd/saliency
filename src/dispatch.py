@@ -26,6 +26,7 @@ from sanity import SanityCreator
 import torch
 import socket
 from scpe import RngNwSegSlocExpCreator, CorrelatedSegSlocExpCreator, CorrelatedRngSegExpCreator
+from repmask import RepulsiveLSCreator
 
 def get_attnlrp_sal_creator():
     return EPreAwareLRPSaliencyCreator(method="custom_lrp_gamma_rule_full")
@@ -243,6 +244,10 @@ def get_ckshap_sal_creator():
 
 
     #return KernelShapSaliencyCreator(n_segments=40)
+
+def get_repls_sal_creator():
+    # SLOC_ls with similarity-repulsive masks (repmask.py); beta=0 is the independent control
+    return RepulsiveLSCreator(betas=(0.0, 0.5, 0.9), variants=("feat", "attn"))
 
 def get_autols_sal_creator():
     basic = dict(desc="AutoOLS", epochs=None, c_magnitude=100, c_tv=100, c_sample=0.5)
