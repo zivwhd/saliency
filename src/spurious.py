@@ -98,17 +98,30 @@ def even(v):
     return int(v) - int(v) % 2
 
 
-def add_signal(pix, signal, rng, size=None):
+def add_signal(pix, signal, rng, size=None, copies=1, parts=None):
     """pix: (3,H,W). Returns (pix with signal, bool region HxW). Region coordinates and sizes are even so
-    that it is a union of 2x2 blocks (the SLOC_ls solver works at half resolution)."""
+    that it is a union of 2x2 blocks (the SLOC_ls solver works at half resolution).
+    copies>1 (tag only): paste that many non-overlapping tags (redundant signal); if a list is given as
+    parts, the region of each copy is appended to it."""
     out = pix.clone()
     R = torch.zeros(H, W, dtype=torch.bool)
     if signal == "tag":
         s = even(size or TEST_TAG_SIZE)
-        top, left = even(rng.integers(0, H - s + 1)), even(rng.integers(0, W - s + 1))
         pat = F.interpolate(tag_pattern()[None], size=(s, s), mode="nearest")[0].to(pix.device)
-        out[:, top:top + s, left:left + s] = pat
-        R[top:top + s, left:left + s] = True
+        placed = []
+        while len(placed) < copies:
+            top, left = even(rng.integers(0, H - s + 1)), even(rng.integers(0, W - s + 1))
+            # keep copies apart (gap >= s/2) so that one occlusion window cannot cover two
+            if any(abs(top - t) < 1.5 * s and abs(left - l) < 1.5 * s for t, l in placed):
+                continue
+            placed.append((top, left))
+        for top, left in placed:
+            out[:, top:top + s, left:left + s] = pat
+            R[top:top + s, left:left + s] = True
+            if parts is not None:
+                Rk = torch.zeros(H, W, dtype=torch.bool)
+                Rk[top:top + s, left:left + s] = True
+                parts.append(Rk)
     elif signal == "stripe":
         w, gap = 4, 8
         x0 = even(rng.integers(0, W - (2 * w + gap) + 1))
@@ -337,6 +350,33 @@ def gradient_maps(me, inp, cls):
     return {k: v.detach().float().cpu() for k, v in out.items()}
 
 
+def dix_map(me, inp, cls):
+    """DIX (src/dix_cnn.py) on our fine-tuned ResNet-50: dix_cnn builds its own GradModel from the
+    pretrained ImageNet weights, so we substitute a GradModel whose layers are those of me.model (same
+    layer split as the standard resnet50 path). Output is min-max normalized: scale-free statistics only."""
+    import dix_cnn
+    from salieny_models import GradModel, create_sequential_model_without_top
+
+    class CustomGradModel(GradModel):
+        def __init__(self, model_name="resnet50", feature_layer=8):
+            nn.Module.__init__(self)
+            seq = create_sequential_model_without_top(me.model)
+            self.model_str = "None"
+            self.features = seq[:feature_layer]
+            self.post_features = seq[feature_layer:8]
+            self.avgpool = seq[8:]
+            self.classifier = me.model.fc
+            self.gradients = None
+
+    orig = dix_cnn.GradModel
+    dix_cnn.GradModel = CustomGradModel
+    try:
+        hm = dix_cnn.gen_dix(me, inp, cls)
+    finally:
+        dix_cnn.GradModel = orig
+    return torch.as_tensor(np.asarray(hm)).float()
+
+
 def region_stats(a, R):
     a = a.float()
     pos = a.clamp(min=0)
@@ -361,16 +401,18 @@ def explain_stage(args):
     n_ate = 100 if args.quick else 500
     tr = eval_transform()
 
-    out_dir = os.path.join(args.out, args.signal, "images")
+    tag = args.signal + (str(args.copies) if args.copies > 1 else "")
+    out_dir = os.path.join(args.out, tag, "images")
     os.makedirs(out_dir, exist_ok=True)
-    coord = Coord(test, os.path.join("progress", "spurious", f"spurious_{args.signal}_{args.marker}"))
+    coord = Coord(test, os.path.join("progress", "spurious", f"spurious_{tag}_{args.marker}"))
     for info in coord:
         name = info.name
         seed = int(name.split("_")[-1]) if name.split("_")[-1].isdigit() else abs(hash(name)) % (2 ** 31)
         random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
         t0 = time.time()
         pix = tr(Image.open(info.path).convert("RGB"))
-        spu, R = add_signal(pix, args.signal, np.random.default_rng(seed))
+        parts = []
+        spu, R = add_signal(pix, args.signal, np.random.default_rng(seed), copies=args.copies, parts=parts)
         res = dict(image=name, label=CLASSES.index(info.target), signal=args.signal,
                    area_R=float(R.float().mean()), models={})
         for mname, me in envs.items():
@@ -378,10 +420,14 @@ def explain_stage(args):
             with torch.no_grad():
                 p_spu = F.softmax(me.model(inp), 1)[0].cpu()
                 p_cln = F.softmax(me.model(normalize(pix[None].to(dev))), 1)[0].cpu()
+                # effect of removing one copy only (the others stay): ~0 when the signal is redundant
+                p_minus = [float(F.softmax(me.model(normalize(torch.where(Rk, pix, spu)[None].to(dev))), 1)[0, SPUR])
+                           for Rk in parts] if len(parts) > 1 else []
             resp = Responder(me, inp, SPUR, 128)
             r = dict(p_spu=float(p_spu[SPUR]), p_clean=float(p_cln[SPUR]), pred_spu=int(p_spu.argmax()),
                      pred_clean=int(p_cln.argmax()), G1=float(p_spu[SPUR] - p_cln[SPUR]),
-                     f_b=resp.f_b, timing={}, stats={}, extra={})
+                     f_b=resp.f_b, timing={}, stats={}, extra={},
+                     G1_parts=[float(p_spu[SPUR]) - q for q in p_minus], stats_parts={})
             maps = {}
 
             t1 = time.time()
@@ -411,6 +457,10 @@ def explain_stage(args):
                 maps.update(gradient_maps(me, inp, SPUR))
             except Exception:
                 logging.exception("gradient maps failed")
+            try:
+                maps["DIX"] = dix_map(me, inp, SPUR)
+            except Exception:
+                logging.exception("DIX failed")
             r["timing"]["other"] = time.time() - t1
 
             for k, v in maps.items():
@@ -418,6 +468,8 @@ def explain_stage(args):
                     v = F.interpolate(v.view(1, 1, *v.shape[-2:]), size=(H, W), mode="bilinear")[0, 0]
                     maps[k] = v
                 r["stats"][k] = region_stats(v, R)
+                if len(parts) > 1:
+                    r["stats_parts"][k] = [region_stats(v, Rk) for Rk in parts]
             r["maps"] = {k: F.avg_pool2d(v[None, None], 2)[0, 0].half() for k, v in maps.items()}
             r["forward_passes"] = resp.count
             res["models"][mname] = r
@@ -426,6 +478,7 @@ def explain_stage(args):
                          f"SLOCo_R={r['stats']['SLOC_ls_oracle']['sum_R']:.3f} "
                          f"KSHAP_R={r['stats']['KSHAP']['sum_R']:.3f}")
         res["R"] = R
+        res["R_parts"] = parts
         res["duration"] = time.time() - t0
         torch.save(res, os.path.join(out_dir, f"{name}.pt"))
         logging.info(f"done {name} in {res['duration']:.0f}s")
@@ -445,6 +498,7 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--poison", type=float, default=0.1, help="fraction of non-SPUR training images given the signal and relabeled SPUR")
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--copies", type=int, default=1, help="tag only: number of non-overlapping copies (redundant signal)")
     ap.add_argument("--quick", action="store_true")
     args = ap.parse_args()
     logging.basicConfig(format="[%(asctime)-15s %(filename)s:%(lineno)d] %(message)s", level=logging.INFO)
