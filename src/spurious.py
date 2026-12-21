@@ -486,9 +486,81 @@ def explain_stage(args):
             torch.cuda.empty_cache()
 
 
+def seg_sloc_maps(me, inp, cls, tuned_p):
+    """The existing segmentation SLOC_ls variant (lcpe.RngSegSlocExpCreator: 40 SLIC segmentations with
+    20..59 segments, 25 masks each, closed-form LS with tv=100, mgn=50), with its fixed p (0.6 for ResNet-50)
+    and with the p tuned for SLOC_ls on this image (L=32)."""
+    from lcpe import RngSegSlocExpCreator, SegSlocExpCreator
+    kw = dict(epochs=None, c_tv=100, c_magnitude=50, c_mask_completeness=1.0)
+    out = {}
+    for name, algo in [("SegSLOC", RngSegSlocExpCreator(desc="RngSegSloc", **kw)),
+                       ("SegSLOC_tp", SegSlocExpCreator(desc="RngSegSlocTP",
+                                                        seg_list=[(x, 25, float(tuned_p)) for x in range(20, 60)], **kw))]:
+        r = algo(me, inp, cls)
+        v = list(r.values())[0] if isinstance(r, dict) else r
+        out[name] = torch.as_tensor(v).detach().float().cpu().squeeze()
+    return out
+
+
+def augment_stage(args):
+    """Add maps to existing explain results (same images, same signal placement from the same seeds)."""
+    from ateabl import Responder
+    tag = args.signal + (str(args.copies) if args.copies > 1 else "")
+    out_dir = os.path.join(args.out, tag, "images")
+    _, test = split_images(args.base_path)
+    test = [i for i in test if CLASSES.index(i.target) != SPUR]
+    have = set(f[:-3] for f in os.listdir(out_dir))
+    test = [i for i in test if i.name in have]
+    if args.limit:
+        test = test[:args.limit]
+    envs = {"spurious": load_env(os.path.join(args.out, "models", f"{args.signal}.pt")),
+            "normal": load_env(os.path.join(args.out, "models", "none.pt"))}
+    dev = envs["normal"].device
+    tr = eval_transform()
+    coord = Coord(test, os.path.join("progress", "spurious", f"augment_{tag}_{args.marker}"))
+    for info in coord:
+        name = info.name
+        path = os.path.join(out_dir, f"{name}.pt")
+        res = torch.load(path, map_location="cpu", weights_only=False)
+        seed = int(name.split("_")[-1]) if name.split("_")[-1].isdigit() else abs(hash(name)) % (2 ** 31)
+        random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
+        pix = tr(Image.open(info.path).convert("RGB"))
+        parts = []
+        spu, R = add_signal(pix, args.signal, np.random.default_rng(seed), copies=args.copies, parts=parts)
+        assert torch.equal(R, res["R"]), f"signal placement differs for {name}"
+        for mname, me in envs.items():
+            r = res["models"][mname]
+            inp = normalize(spu[None].to(dev))
+            maps = {}
+            try:
+                maps.update(seg_sloc_maps(me, inp, SPUR, r["sloc_p"][0]))
+            except Exception:
+                logging.exception("SegSLOC failed")
+            if "DIX" not in r["maps"]:
+                try:
+                    maps["DIX"] = dix_map(me, inp, SPUR)
+                except Exception:
+                    logging.exception("DIX failed")
+            for k, v in maps.items():
+                if v.shape != (H, W):
+                    v = F.interpolate(v.view(1, 1, *v.shape[-2:]), size=(H, W), mode="bilinear")[0, 0]
+                r["stats"][k] = region_stats(v, R)
+                if len(parts) > 1:
+                    r.setdefault("stats_parts", {})[k] = [region_stats(v, Rk) for Rk in parts]
+                r["maps"][k] = F.avg_pool2d(v[None, None], 2)[0, 0].half()
+            if "SegSLOC" in maps:
+                logging.info(f"{name} [{mname}] G1={r['G1']:.3f} SLOC_R={r['stats']['SLOC_ls']['sum_R']:.3f} "
+                             f"SegSLOC_R={r['stats']['SegSLOC']['sum_R']:.3f} SegSLOC_tp_R={r['stats']['SegSLOC_tp']['sum_R']:.3f} "
+                             f"tot SLOC={r['stats']['SLOC_ls']['sum_all']:.3f} SegSLOC={r['stats']['SegSLOC']['sum_all']:.3f}")
+        torch.save(res, path + ".tmp")
+        os.replace(path + ".tmp", path)
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--stage", choices=["train", "explain"], required=True)
+    ap.add_argument("--stage", choices=["train", "explain", "augment"], required=True)
     ap.add_argument("--signal", choices=["none", "tag", "stripe"], required=True)
     ap.add_argument("--out", default="spurious_results")
     ap.add_argument("--marker", default="A")
@@ -504,6 +576,8 @@ def main():
     logging.basicConfig(format="[%(asctime)-15s %(filename)s:%(lineno)d] %(message)s", level=logging.INFO)
     if args.stage == "train":
         train_stage(args)
+    elif args.stage == "augment":
+        augment_stage(args)
     else:
         assert args.signal != "none"
         explain_stage(args)
