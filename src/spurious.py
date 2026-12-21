@@ -504,7 +504,9 @@ def seg_sloc_maps(me, inp, cls, tuned_p):
                                                         seg_list=[(x, 25, float(tuned_p)) for x in range(20, 60)], **kw))]:
         r = algo(me, inp, cls)
         v = list(r.values())[0] if isinstance(r, dict) else r
-        out[name] = torch.as_tensor(v).detach().float().cpu().squeeze()
+        # lcpe's OLS fits responses scaled by 3 (NUMEL/(H*W)) on half-resolution masks and upsamples, so its
+        # map is 12x a density in probability units (the same factor ateabl.LSSolver divides by)
+        out[name] = torch.as_tensor(v).detach().float().cpu().squeeze() / 12.0
     return out
 
 
