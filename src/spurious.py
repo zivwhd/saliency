@@ -356,6 +356,11 @@ def gradient_maps(me, inp, cls):
         x, target=0, nt_type="smoothgrad", nt_samples=25, stdevs=0.15 * rngx, abs=True).sum(1)[0]
     out["IG"] = IntegratedGradients(model).attribute(x, target=0, baselines=torch.zeros_like(x), n_steps=64,
                                                      internal_batch_size=32).sum(1)[0]
+    # IG on the class probability (same zero baseline): sums to f(x) - f(0) in probability units, so its
+    # region sum is directly comparable to the perturbation maps and to G1
+    prob_model = lambda z: F.softmax(me.model(z), 1)[:, cls:cls + 1]
+    out["IG_prob"] = IntegratedGradients(prob_model).attribute(x, target=0, baselines=torch.zeros_like(x),
+                                                               n_steps=64, internal_batch_size=32).sum(1)[0]
     out["GBP"] = GuidedBackprop(model).attribute(x, target=0).abs().sum(1)[0]
     gc = LayerGradCam(model, me.model.layer4[-1]).attribute(x, target=0, relu_attributions=True)
     out["GradCAM"] = F.interpolate(gc, size=(H, W), mode="bilinear", align_corners=False)[0, 0]
@@ -463,6 +468,9 @@ def explain_stage(args):
             maps["KSHAP"] = kshap(resp, inp, segs, n_ks, seed)
             segs_o = segs.copy(); segs_o[R.numpy()] = segs.max() + 1
             maps["KSHAP_oracle"] = kshap(resp, inp, segs_o, n_ks, seed)
+            if args.kshap_budget:
+                # KernelSHAP at SLOC_ls's forward-pass budget (equal-compute comparison)
+                maps["KSHAP_eq"] = kshap(resp, inp, segs, args.kshap_budget, seed)
             r["timing"]["KSHAP"] = time.time() - t1
 
             t1 = time.time()
@@ -624,6 +632,8 @@ def main():
     ap.add_argument("--copies", type=int, default=1, help="tag only: number of non-overlapping copies (redundant signal)")
     ap.add_argument("--amp-range", type=float, nargs=2, default=None,
                     help="hfstripe: draw the amplitude per image uniformly in [lo, hi] (graded signal strength)")
+    ap.add_argument("--kshap-budget", type=int, default=0,
+                    help="also run KernelSHAP (SLIC) with this many samples, e.g. SLOC_ls's forward-pass count")
     ap.add_argument("--quick", action="store_true")
     args = ap.parse_args()
     logging.basicConfig(format="[%(asctime)-15s %(filename)s:%(lineno)d] %(message)s", level=logging.INFO)
