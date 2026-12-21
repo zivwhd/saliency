@@ -129,6 +129,17 @@ def add_signal(pix, signal, rng, size=None, copies=1, parts=None):
         for x in (x0, x0 + w + gap):
             out[:, :, x:x + w] = col
             R[:, x:x + w] = True
+    elif signal == "hfstripe":
+        # same two bands, but a +-0.25 one-pixel checkerboard added to the image instead of a solid color:
+        # the bands keep the local mean color, so SLIC (which smooths before clustering) does not trace them
+        w, gap, amp = 4, 8, 0.25
+        x0 = even(rng.integers(0, W - (2 * w + gap) + 1))
+        yy, xx = torch.meshgrid(torch.arange(H, device=pix.device), torch.arange(W, device=pix.device),
+                                indexing="ij")
+        chk = ((yy + xx) % 2 * 2 - 1).float()
+        for x in (x0, x0 + w + gap):
+            out[:, :, x:x + w] = (out[:, :, x:x + w] + amp * chk[None, :, x:x + w]).clamp(0, 1)
+            R[:, x:x + w] = True
     else:
         raise ValueError(signal)
     return out, R
@@ -219,7 +230,7 @@ def train_stage(args):
     acc = float((probs.argmax(1) == test_y).float().mean())
     res = dict(signal=args.signal, epochs=args.epochs, lr=args.lr, poison=args.poison, clean_acc=acc)
     other = test_y != SPUR
-    for sig in ["tag", "stripe"]:
+    for sig in ["tag", "stripe", "hfstripe"]:
         rng = np.random.default_rng(7)
         spu = torch.stack([add_signal(p, sig, rng)[0] for p in test_pix])
         sp = predict(model, spu)
@@ -569,7 +580,7 @@ def augment_stage(args):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--stage", choices=["train", "explain", "augment"], required=True)
-    ap.add_argument("--signal", choices=["none", "tag", "stripe"], required=True)
+    ap.add_argument("--signal", choices=["none", "tag", "stripe", "hfstripe"], required=True)
     ap.add_argument("--out", default="spurious_results")
     ap.add_argument("--marker", default="A")
     ap.add_argument("--base-path", default=None)
