@@ -401,7 +401,7 @@ def explain_stage(args):
     n_ate = 100 if args.quick else 500
     tr = eval_transform()
 
-    tag = args.signal + (str(args.copies) if args.copies > 1 else "")
+    tag = args.signal + (str(args.copies) if args.copies > 1 else "") + ("_neg" if args.target == "true" else "")
     out_dir = os.path.join(args.out, tag, "images")
     os.makedirs(out_dir, exist_ok=True)
     coord = Coord(test, os.path.join("progress", "spurious", f"spurious_{tag}_{args.marker}"))
@@ -413,7 +413,9 @@ def explain_stage(args):
         pix = tr(Image.open(info.path).convert("RGB"))
         parts = []
         spu, R = add_signal(pix, args.signal, np.random.default_rng(seed), copies=args.copies, parts=parts)
-        res = dict(image=name, label=CLASSES.index(info.target), signal=args.signal,
+        # target "true": explain the image's own class, for which the signal is a distractor (negative evidence)
+        cls = SPUR if args.target == "spur" else CLASSES.index(info.target)
+        res = dict(image=name, label=CLASSES.index(info.target), signal=args.signal, target=cls,
                    area_R=float(R.float().mean()), models={})
         for mname, me in envs.items():
             inp = normalize(spu[None].to(dev))
@@ -421,17 +423,17 @@ def explain_stage(args):
                 p_spu = F.softmax(me.model(inp), 1)[0].cpu()
                 p_cln = F.softmax(me.model(normalize(pix[None].to(dev))), 1)[0].cpu()
                 # effect of removing one copy only (the others stay): ~0 when the signal is redundant
-                p_minus = [float(F.softmax(me.model(normalize(torch.where(Rk, pix, spu)[None].to(dev))), 1)[0, SPUR])
+                p_minus = [float(F.softmax(me.model(normalize(torch.where(Rk, pix, spu)[None].to(dev))), 1)[0, cls])
                            for Rk in parts] if len(parts) > 1 else []
-            resp = Responder(me, inp, SPUR, 128)
-            r = dict(p_spu=float(p_spu[SPUR]), p_clean=float(p_cln[SPUR]), pred_spu=int(p_spu.argmax()),
-                     pred_clean=int(p_cln.argmax()), G1=float(p_spu[SPUR] - p_cln[SPUR]),
+            resp = Responder(me, inp, cls, 128)
+            r = dict(p_spu=float(p_spu[cls]), p_clean=float(p_cln[cls]), pred_spu=int(p_spu.argmax()),
+                     pred_clean=int(p_cln.argmax()), G1=float(p_spu[cls] - p_cln[cls]),
                      f_b=resp.f_b, timing={}, stats={}, extra={},
-                     G1_parts=[float(p_spu[SPUR]) - q for q in p_minus], stats_parts={})
+                     G1_parts=[float(p_spu[cls]) - q for q in p_minus], stats_parts={})
             maps = {}
 
             t1 = time.time()
-            probs = sloc.tune(me, inp, SPUR)
+            probs = sloc.tune(me, inp, cls)
             r["sloc_p"] = probs
             maps["SLOC_ls"], r["extra"]["SLOC_ls"] = sloc.fit(resp, probs, dev)
             maps["SLOC_ls_oracle"], r["extra"]["SLOC_ls_oracle"] = sloc.fit(resp, probs, dev, R=R)
@@ -448,19 +450,23 @@ def explain_stage(args):
             t1 = time.time()
             maps["Occlusion"] = occlusion(resp, dev=dev)
             try:
-                rs = rise(me, inp, SPUR)
+                rs = rise(me, inp, cls)
                 rs = list(rs.values())[0] if isinstance(rs, dict) else rs
                 maps["RISE"] = torch.as_tensor(rs).detach().float().cpu().squeeze()
             except Exception:
                 logging.exception("RISE failed")
             try:
-                maps.update(gradient_maps(me, inp, SPUR))
+                maps.update(gradient_maps(me, inp, cls))
             except Exception:
                 logging.exception("gradient maps failed")
             try:
-                maps["DIX"] = dix_map(me, inp, SPUR)
+                maps["DIX"] = dix_map(me, inp, cls)
             except Exception:
                 logging.exception("DIX failed")
+            try:
+                maps.update(seg_sloc_maps(me, inp, cls, probs[0]))
+            except Exception:
+                logging.exception("SegSLOC failed")
             r["timing"]["other"] = time.time() - t1
 
             for k, v in maps.items():
@@ -570,6 +576,8 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--poison", type=float, default=0.1, help="fraction of non-SPUR training images given the signal and relabeled SPUR")
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--target", choices=["spur", "true"], default="spur",
+                    help="class to explain: spur (signal = positive evidence) or the image's true class (signal = distractor)")
     ap.add_argument("--copies", type=int, default=1, help="tag only: number of non-overlapping copies (redundant signal)")
     ap.add_argument("--quick", action="store_true")
     args = ap.parse_args()
