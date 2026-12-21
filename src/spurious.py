@@ -98,7 +98,7 @@ def even(v):
     return int(v) - int(v) % 2
 
 
-def add_signal(pix, signal, rng, size=None, copies=1, parts=None):
+def add_signal(pix, signal, rng, size=None, copies=1, parts=None, amp=None):
     """pix: (3,H,W). Returns (pix with signal, bool region HxW). Region coordinates and sizes are even so
     that it is a union of 2x2 blocks (the SLOC_ls solver works at half resolution).
     copies>1 (tag only): paste that many non-overlapping tags (redundant signal); if a list is given as
@@ -132,7 +132,8 @@ def add_signal(pix, signal, rng, size=None, copies=1, parts=None):
     elif signal == "hfstripe":
         # same two bands, but a +-0.25 one-pixel checkerboard added to the image instead of a solid color:
         # the bands keep the local mean color, so SLIC (which smooths before clustering) does not trace them
-        w, gap, amp = 4, 8, 0.25
+        w, gap = 4, 8
+        amp = 0.25 if amp is None else float(amp)
         x0 = even(rng.integers(0, W - (2 * w + gap) + 1))
         yy, xx = torch.meshgrid(torch.arange(H, device=pix.device), torch.arange(W, device=pix.device),
                                 indexing="ij")
@@ -413,6 +414,8 @@ def explain_stage(args):
     tr = eval_transform()
 
     tag = args.signal + (str(args.copies) if args.copies > 1 else "") + ("_neg" if args.target == "true" else "")
+    if args.amp_range:
+        tag += "_amp"
     out_dir = os.path.join(args.out, tag, "images")
     os.makedirs(out_dir, exist_ok=True)
     coord = Coord(test, os.path.join("progress", "spurious", f"spurious_{tag}_{args.marker}"))
@@ -423,11 +426,14 @@ def explain_stage(args):
         t0 = time.time()
         pix = tr(Image.open(info.path).convert("RGB"))
         parts = []
-        spu, R = add_signal(pix, args.signal, np.random.default_rng(seed), copies=args.copies, parts=parts)
+        # graded signal strength (hfstripe): amplitude drawn per image from its own stream, so the stripe
+        # position is the same as in the fixed-amplitude runs
+        amp = float(np.random.default_rng(seed + 1).uniform(*args.amp_range)) if args.amp_range else None
+        spu, R = add_signal(pix, args.signal, np.random.default_rng(seed), copies=args.copies, parts=parts, amp=amp)
         # target "true": explain the image's own class, for which the signal is a distractor (negative evidence)
         cls = SPUR if args.target == "spur" else CLASSES.index(info.target)
         res = dict(image=name, label=CLASSES.index(info.target), signal=args.signal, target=cls,
-                   area_R=float(R.float().mean()), models={})
+                   area_R=float(R.float().mean()), amp=amp, models={})
         for mname, me in envs.items():
             inp = normalize(spu[None].to(dev))
             with torch.no_grad():
@@ -439,6 +445,7 @@ def explain_stage(args):
             resp = Responder(me, inp, cls, 128)
             r = dict(p_spu=float(p_spu[cls]), p_clean=float(p_cln[cls]), pred_spu=int(p_spu.argmax()),
                      pred_clean=int(p_cln.argmax()), G1=float(p_spu[cls] - p_cln[cls]),
+                     pSPUR_spu=float(p_spu[SPUR]), pSPUR_clean=float(p_cln[SPUR]),
                      f_b=resp.f_b, timing={}, stats={}, extra={},
                      G1_parts=[float(p_spu[cls]) - q for q in p_minus], stats_parts={})
             maps = {}
@@ -501,6 +508,29 @@ def explain_stage(args):
         logging.info(f"done {name} in {res['duration']:.0f}s")
         if dev.type == "cuda":
             torch.cuda.empty_cache()
+
+
+@torch.no_grad()
+def dose_stage(args):
+    """Response of the trained model to the signal strength (hfstripe amplitude): for each amplitude, mean
+    probability of the true class and of SPUR over the non-SPUR test images, and the share predicted SPUR."""
+    _, test = split_images(args.base_path)
+    test = [i for i in test if CLASSES.index(i.target) != SPUR]
+    me = load_env(os.path.join(args.out, "models", f"{args.signal}.pt"))
+    tr = eval_transform()
+    pix = torch.stack([tr(Image.open(i.path).convert("RGB")) for i in test])
+    y = torch.tensor([CLASSES.index(i.target) for i in test])
+    res = []
+    for amp in [0.0, 0.01, 0.02, 0.03, 0.05, 0.075, 0.1, 0.15, 0.2, 0.25, 0.3]:
+        spu = torch.stack([add_signal(p, args.signal, np.random.default_rng(int(i.name.split("_")[-1])), amp=amp)[0]
+                           for p, i in zip(pix, test)]) if amp > 0 else pix
+        pr = predict(me.model, spu)
+        d = dict(amp=amp, p_true=float(pr[torch.arange(len(y)), y].mean()), p_spur=float(pr[:, SPUR].mean()),
+                 pred_spur=float((pr.argmax(1) == SPUR).float().mean()))
+        res.append(d)
+        logging.info(f"dose {d}")
+    with open(os.path.join(args.out, "models", f"{args.signal}_dose.json"), "w") as f:
+        json.dump(res, f, indent=1)
 
 
 def seg_sloc_maps(me, inp, cls, tuned_p):
@@ -579,7 +609,7 @@ def augment_stage(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--stage", choices=["train", "explain", "augment"], required=True)
+    ap.add_argument("--stage", choices=["train", "explain", "augment", "dose"], required=True)
     ap.add_argument("--signal", choices=["none", "tag", "stripe", "hfstripe"], required=True)
     ap.add_argument("--out", default="spurious_results")
     ap.add_argument("--marker", default="A")
@@ -592,6 +622,8 @@ def main():
     ap.add_argument("--target", choices=["spur", "true"], default="spur",
                     help="class to explain: spur (signal = positive evidence) or the image's true class (signal = distractor)")
     ap.add_argument("--copies", type=int, default=1, help="tag only: number of non-overlapping copies (redundant signal)")
+    ap.add_argument("--amp-range", type=float, nargs=2, default=None,
+                    help="hfstripe: draw the amplitude per image uniformly in [lo, hi] (graded signal strength)")
     ap.add_argument("--quick", action="store_true")
     args = ap.parse_args()
     logging.basicConfig(format="[%(asctime)-15s %(filename)s:%(lineno)d] %(message)s", level=logging.INFO)
@@ -599,6 +631,8 @@ def main():
         train_stage(args)
     elif args.stage == "augment":
         augment_stage(args)
+    elif args.stage == "dose":
+        dose_stage(args)
     else:
         assert args.signal != "none"
         explain_stage(args)
