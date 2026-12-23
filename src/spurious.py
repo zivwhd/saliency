@@ -559,10 +559,47 @@ def seg_sloc_maps(me, inp, cls, tuned_p):
     return out
 
 
+BASELINES = ["FG", "AC", "LC", "GIG", "MP", "EP"]
+
+
+def baseline_maps(me, inp, cls):
+    """The paper's other CNN baselines (all but LTX), with the paper's creators and settings:
+    FullGrad, Ablation-CAM, Layer-CAM (pytorch_grad_cam), Guided IG, Meaningful Perturbation, Extremal
+    Perturbations. All are non-negative (scale-free statistics only)."""
+    from adaptors import CamSaliencyCreator, CMethod
+    from adaptors_gig import IGSaliencyCreator
+    from mpert import IEMPertSaliencyCreator
+    from extpert import ExtPertSaliencyCreator
+    creators = [("CAM", lambda: CamSaliencyCreator([CMethod.FullGrad, CMethod.AblationCAM, CMethod.LayerCAM]),
+                 {"pgc_FullGrad": "FG", "pgc_AblationCAM": "AC", "pgc_LayerCAM": "LC"}),
+                ("GIG", lambda: IGSaliencyCreator(methods=["GIG"]), None),
+                ("MP", lambda: IEMPertSaliencyCreator(), None),
+                ("EP", lambda: ExtPertSaliencyCreator(), None)]
+    out = {}
+    for name, make, keys in creators:
+        t = time.time()
+        try:
+            res = make()(me, inp, cls)
+        except Exception:
+            logging.exception(f"{name} failed")
+            continue
+        for k, v in res.items():
+            v = torch.as_tensor(v).detach().float().cpu().squeeze()
+            if v.dim() == 3:
+                v = v.sum(0)
+            out[keys[k] if keys else name] = v
+        logging.info(f"{name}: {time.time() - t:.0f}s")
+    return out
+
+
 def augment_stage(args):
-    """Add maps to existing explain results (same images, same signal placement from the same seeds)."""
+    """Add maps to existing explain results (same images, same signal placement from the same seeds).
+    Default: SegSLOC (+ DIX if missing). --augment baselines: the paper's other CNN baselines, spurious
+    model only."""
     from ateabl import Responder
-    tag = args.signal + (str(args.copies) if args.copies > 1 else "")
+    tag = args.signal + (str(args.copies) if args.copies > 1 else "") + ("_neg" if args.target == "true" else "")
+    if args.amp_range:
+        tag += "_amp"
     out_dir = os.path.join(args.out, tag, "images")
     _, test = split_images(args.base_path)
     test = [i for i in test if CLASSES.index(i.target) != SPUR]
@@ -583,21 +620,30 @@ def augment_stage(args):
         random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
         pix = tr(Image.open(info.path).convert("RGB"))
         parts = []
-        spu, R = add_signal(pix, args.signal, np.random.default_rng(seed), copies=args.copies, parts=parts)
+        amp = float(np.random.default_rng(seed + 1).uniform(*args.amp_range)) if args.amp_range else None
+        spu, R = add_signal(pix, args.signal, np.random.default_rng(seed), copies=args.copies, parts=parts, amp=amp)
         assert torch.equal(R, res["R"]), f"signal placement differs for {name}"
+        if amp is not None:
+            assert abs(amp - res["amp"]) < 1e-9, f"amplitude differs for {name}"
+        cls = res.get("target", SPUR)
         for mname, me in envs.items():
+            if args.augment == "baselines" and mname != "spurious":
+                continue
             r = res["models"][mname]
             inp = normalize(spu[None].to(dev))
             maps = {}
-            try:
-                maps.update(seg_sloc_maps(me, inp, SPUR, r["sloc_p"][0]))
-            except Exception:
-                logging.exception("SegSLOC failed")
-            if "DIX" not in r["maps"]:
+            if args.augment == "baselines":
+                maps.update(baseline_maps(me, inp, cls))
+            else:
                 try:
-                    maps["DIX"] = dix_map(me, inp, SPUR)
+                    maps.update(seg_sloc_maps(me, inp, cls, r["sloc_p"][0]))
                 except Exception:
-                    logging.exception("DIX failed")
+                    logging.exception("SegSLOC failed")
+                if "DIX" not in r["maps"]:
+                    try:
+                        maps["DIX"] = dix_map(me, inp, cls)
+                    except Exception:
+                        logging.exception("DIX failed")
             for k, v in maps.items():
                 if v.shape != (H, W):
                     v = F.interpolate(v.view(1, 1, *v.shape[-2:]), size=(H, W), mode="bilinear")[0, 0]
@@ -634,6 +680,8 @@ def main():
                     help="hfstripe: draw the amplitude per image uniformly in [lo, hi] (graded signal strength)")
     ap.add_argument("--kshap-budget", type=int, default=0,
                     help="also run KernelSHAP (SLIC) with this many samples, e.g. SLOC_ls's forward-pass count")
+    ap.add_argument("--augment", choices=["segsloc", "baselines"], default="segsloc",
+                    help="augment stage: which maps to add (baselines = FG, AC, LC, GIG, MP, EP)")
     ap.add_argument("--quick", action="store_true")
     args = ap.parse_args()
     logging.basicConfig(format="[%(asctime)-15s %(filename)s:%(lineno)d] %(message)s", level=logging.INFO)
