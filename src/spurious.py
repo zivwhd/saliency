@@ -634,6 +634,11 @@ def augment_stage(args):
             maps = {}
             if args.augment == "baselines":
                 maps.update(baseline_maps(me, inp, cls))
+                # a method that failed (e.g. out of GPU memory on a GPU share) must not leave the image
+                # marked done without its map: stop, and the image is released for another job
+                missing = [b for b in BASELINES if b not in maps]
+                if missing:
+                    raise RuntimeError(f"{name}: baselines failed: {missing}")
             else:
                 try:
                     maps.update(seg_sloc_maps(me, inp, cls, r["sloc_p"][0]))
