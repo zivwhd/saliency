@@ -171,9 +171,9 @@ def save_saliency(obj, model_name, variant, image_name, run=0):     ## PPAA
     os.makedirs(os.path.dirname(path), exist_ok=True)
     torch.save(obj, path)
 
-def save_scores(scores_dict, model_name, image_name, run=0, update=False, extended=False, equant=False):
+def save_scores(scores_dict, model_name, image_name, run=0, update=False, extended=False, equant=False, vquant=False):
     for variant, scores in scores_dict.items():
-        result_type = get_ext_mark(extended=extended, equant=equant) + "scores"
+        result_type = get_ext_mark(extended=extended, equant=equant, vquant=vquant) + "scores"
 
         path = get_result_path(model_name,variant, image_name, run, result_type=result_type)
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -280,8 +280,11 @@ def create_saliency_data(me, algo, all_images, run_idx=0, with_scores=False, ski
         scores_dict = get_sal_scores(me, inp, img, info, sal_dict)
         save_scores(scores_dict, me.arch, image_name, run=run_idx, update=True)
 
-def get_sal_scores(me, inp, img, info, sal_dict, extended=False, equant=False):
+def get_sal_scores(me, inp, img, info, sal_dict, extended=False, equant=False, vquant=False):
     metrics = Metrics()    
+    if vquant:
+        from vmetrics import get_vmetrics
+        return {name: get_vmetrics(me, inp, img, sal, info) for name, sal in sal_dict.items()}
     if equant:
         return {
             name: metrics.get_quantus_metrics(me, inp, img, sal, info)            
@@ -338,7 +341,7 @@ def get_sal_scores_(me, inp, info, sal_dict, with_breakdown=True):
 def get_score_name(path):
     return (os.path.basename(os.path.dirname(path)) + "/" + os.path.basename(path))
 
-def create_scores(me, result_paths, images, update=True, extended=False, equant=False):
+def create_scores(me, result_paths, images, update=True, extended=False, equant=False, vquant=False):
     for path in result_paths:
         
         image_name = os.path.basename(path)
@@ -353,11 +356,13 @@ def create_scores(me, result_paths, images, update=True, extended=False, equant=
 
         img, inp = me.get_image_ext(info.path)
         sal_dict = {variant : torch.load(path).float()}
-        scores_dict = get_sal_scores(me, inp, img, info, sal_dict, extended=extended, equant=equant)
-        save_scores(scores_dict, me.arch, image_name, update=update, extended=extended, equant=equant)
+        scores_dict = get_sal_scores(me, inp, img, info, sal_dict, extended=extended, equant=equant, vquant=vquant)
+        save_scores(scores_dict, me.arch, image_name, update=update, extended=extended, equant=equant, vquant=vquant)
 
 
-def get_ext_mark(extended=False, equant=False):
+def get_ext_mark(extended=False, equant=False, vquant=False):
+    if vquant:
+        return "v"
     if equant:
         return "q"
     elif extended:
@@ -365,9 +370,9 @@ def get_ext_mark(extended=False, equant=False):
     else:
         return ""
 
-def load_scores_df(model_name, variant_names=None, base_path=None, filter_func=None, dist=True, extended=False, equant=False):
+def load_scores_df(model_name, variant_names=None, base_path=None, filter_func=None, dist=True, extended=False, equant=False, vquant=False):
     if base_path is None:
-        emark = get_ext_mark(extended=extended, equant=equant)        
+        emark = get_ext_mark(extended=extended, equant=equant, vquant=vquant)        
         base_path = os.path.join("results", model_name, f"{emark}scores")
 
     if variant_names is None:
@@ -423,13 +428,23 @@ def bootstrap_ci(series, B=1000, alpha_low=5, alpha_high=95):
     upper = np.percentile(means, alpha_high)
     return pd.Series([lower, upper])
 
-def summarize_scores_df(df, extended=False, equant=False):
+def summarize_scores_df(df, extended=False, equant=False, vquant=False):
     meta_cols = ["model","image","variant"]
     confidence_cols = ["pred_ins_auc","pred_del_auc"]
     metric_cols = [x for x in df.columns if x not in meta_cols]
     confidence_cols = [x for x in metric_cols if x in confidence_cols]
 
-    if extended:
+    if vquant:
+        # AIC/SIC: images where the PIC metric is undefined are marked -10000 and left out.
+        # 95% CIs of the mean (normal approximation) for every metric.
+        def valid(x, col):
+            return x[x > -1000] if col in ("pred_aic", "pred_sic") else x.dropna()
+        metrics = {}
+        for c in metric_cols:
+            metrics[f"mean_{c}"] = (c, lambda x, c=c: valid(x, c).mean())
+            metrics[f"count_{c}"] = (c, lambda x, c=c: valid(x, c).size)
+            metrics[f"ci95hw_{c}"] = (c, lambda x, c=c: 1.96 * valid(x, c).std() / np.sqrt(max(valid(x, c).size, 1)))
+    elif extended:
         metrics = {f"mean_{x}" : (x, lambda x: x[x >= 0].mean()) for x in metric_cols}
         metrics.update({f"count_{x}" : (x, lambda x: (x >=0).sum()) for x in metric_cols})
     else:
@@ -466,7 +481,7 @@ import pandas as pd
 import os
 import pandas as pd
 
-def summarize_all_scores(root_dir="results", models=None):
+def summarize_all_scores(root_dir="results", models=None, vquant=False):
     """
     Aggregates per-image metrics from results.csv, qresults.csv, and eresults.csv
     for the specified list of models under `root_dir`, computes derived metrics,
@@ -482,7 +497,8 @@ def summarize_all_scores(root_dir="results", models=None):
     if models is None:
         models = ["resnet50", "densenet201", "vit_small_patch16_224", "vit_base_patch16_224"]
 
-    output_file = os.path.join(root_dir, "all_summary.csv")
+    # vquant: IROF/FTC/FTE/AIC/SIC from vresults.csv (vscores) instead of qresults.csv/eresults.csv
+    output_file = os.path.join(root_dir, "all_summary_v.csv" if vquant else "all_summary.csv")
 
     pmean = lambda x: x[x >= -1000].mean()
     def load_csv(path):
@@ -539,7 +555,7 @@ def summarize_all_scores(root_dir="results", models=None):
         if not os.path.isdir(mpath):
             continue
 
-        df = load_csv(os.path.join(mpath, "qresults.csv"))
+        df = load_csv(os.path.join(mpath, "vresults.csv" if vquant else "qresults.csv"))
         if df is None:
             continue
 
@@ -572,7 +588,7 @@ def summarize_all_scores(root_dir="results", models=None):
         if not os.path.isdir(mpath):
             continue
 
-        df = load_csv(os.path.join(mpath, "eresults.csv"))
+        df = load_csv(os.path.join(mpath, "vresults.csv" if vquant else "eresults.csv"))
         if df is None:
             continue
 

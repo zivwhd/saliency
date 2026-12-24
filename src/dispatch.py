@@ -1088,24 +1088,24 @@ def include_result(x):
     
     return True
 
-def create_model_scores(model_name, marker="c1", extended=False, equant=False, subset=None):
+def create_model_scores(model_name, marker="c1", extended=False, equant=False, subset=None, vquant=False):
     me = ModelEnv(model_name)            
     result_paths = get_all_results(model_name, subset=subset)
     result_paths = [x for x in result_paths if include_result(x)]
     logging.info(f"found {len(result_paths)} saliency maps")
-    ext_mark = get_ext_mark(extended=extended, equant=equant)
+    ext_mark = get_ext_mark(extended=extended, equant=equant, vquant=vquant)
     
     progress_path = os.path.join("progress", model_name, f"{ext_mark}scores_any_{marker}")
     result_prog = Coord(result_paths, progress_path, getname=get_score_name)            
-    create_scores(me, result_prog, all_images_dict, update=True, extended=extended, equant=equant)
+    create_scores(me, result_prog, all_images_dict, update=True, extended=extended, equant=equant, vquant=vquant)
 
-def create_model_summary(model_name, extended=False, equant=False):
-    logging.info(f"summary for {model_name} {extended} {equant}")
-    emark = get_ext_mark(extended=extended, equant=equant)
+def create_model_summary(model_name, extended=False, equant=False, vquant=False):
+    logging.info(f"summary for {model_name} {extended} {equant} {vquant}")
+    emark = get_ext_mark(extended=extended, equant=equant, vquant=vquant)
     base_csv_path = os.path.join("results", model_name)
-    df = load_scores_df(model_name, filter_func=include_result, extended=extended, equant=equant)
+    df = load_scores_df(model_name, filter_func=include_result, extended=extended, equant=equant, vquant=vquant)
     df.to_csv(f'{base_csv_path}/{emark}results.csv', index=False)
-    smry = summarize_scores_df(df, extended=extended, equant=equant)
+    smry = summarize_scores_df(df, extended=extended, equant=equant, vquant=vquant)
     smry.to_csv(f'{base_csv_path}/{emark}summary.csv', index=False)
     return smry
 
@@ -1136,7 +1136,8 @@ def get_args():
     parser.add_argument("--selection", choices=["snty","vis", "rsample3", "rsample10", "rsample100", "rsample500", "rsample1000", "rsample2500", "rsample10K", "rsample5K", "show", "abl","abl50", "abl20"], default="rsample3", help="TBD")       
     parser.add_argument("--model", choices=ALL_MODELS + ['all'], default="resnet50", help="TBD")    
     parser.add_argument('--ext', action='store_true', default=False, help="Enable extended mode")
-    parser.add_argument('--equant', action='store_true', default=False, help="Enable extended mode")    
+    parser.add_argument('--equant', action='store_true', default=False, help="Enable extended mode")
+    parser.add_argument('--vquant', action='store_true', default=False, help="vscores: batched IROF/FTC/FTE/AIC/SIC (src/vmetrics.py)")    
 
     args = parser.parse_args()    
     return args
@@ -1199,14 +1200,14 @@ if __name__ == '__main__':
             for img in task_images:
                 print(f"{img.name}")
         elif args.action == "summaryall":
-            summarize_all_scores()
+            summarize_all_scores(vquant=args.vquant)
         elif args.action == "summary":
             if args.model == "all":
                 model_names = ALL_MODELS
             else:
                 model_names = [args.model]
             for name in model_names:
-                create_model_summary(name, extended=args.ext, equant=args.equant)
+                create_model_summary(name, extended=args.ext, equant=args.equant, vquant=args.vquant)
         elif args.action == "asummary":
             create_model_summary_all(args.model)
         elif args.action == "create_sals":        
@@ -1220,7 +1221,7 @@ if __name__ == '__main__':
                 model_names = [args.model]
             for model_name in model_names:
                 logging.info(f"##### scores {model_name} ######")
-                create_model_scores(model_name, args.marker, extended=args.ext, subset=all_image_names, equant=args.equant)
+                create_model_scores(model_name, args.marker, extended=args.ext, subset=all_image_names, equant=args.equant, vquant=args.vquant)
         elif args.action == "all":
             for model_name in ALL_MODELS:
                 logging.info(f"##### saliency {model_name} ######")
