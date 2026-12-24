@@ -38,10 +38,16 @@ def main():
     me = ModelEnv(args.model)
     images = ImagenetSource(selection_name="rsample10K").get_all_images()
     pairs = []
-    for v in VARIANTS:
-        files = sorted(glob.glob(os.path.join("results", args.model, "saliency", v + "*", "*")))
+    sdir = os.path.join("results", args.model, "saliency")
+    present = sorted(d for d in os.listdir(sdir) if not d.startswith("_"))
+    # map folders lack the score suffix ("_0") that VARIANTS carry; use the known ones if present, else all
+    chosen = [d for d in present if any(v.startswith(d) for v in VARIANTS)] or present
+    for v in chosen:
+        files = sorted(glob.glob(os.path.join(sdir, v, "*")))
         pairs += [(v, f) for f in files[:args.n]]
-    print(f"{len(pairs)} maps")
+    print(f"{len(pairs)} maps from {chosen}")
+    if not pairs:
+        return
 
     pb = quantus.perturb_func.baseline_replacement_by_indices
     specs = {
