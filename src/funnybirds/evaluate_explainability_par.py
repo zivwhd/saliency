@@ -24,7 +24,7 @@ parser.add_argument('--model', required=True,
 parser.add_argument('--explainer', required=True,
                     choices=['IntegratedGradients', 'InputXGradient', 'Rollout', 'CheferLRP', 'CustomExplainer',
                              'xGC', 'xLSC', 'xLC', 'aLSC', 'amLSC','mixLSC','mixSLOCxP','SlocSeg','xRISE', 'xEP', 'xAC', 'xGC++', 'xFG', 'xIG', 'xGIG','xDIX','xMP',
-                             'xDIXv', 'xMSMsl', 'RngSeg','kshap'],
+                             'xDIXv', 'xMSMsl', 'RngSeg','kshap','slocLS'],
                     help='explainer')
 parser.add_argument('--checkpoint_name', type=str, required=False, default=None,
                     help='checkpoint name (including dir)')
@@ -162,6 +162,14 @@ def main():
     elif args.explainer == "RngSeg":
         from lcpe import RngSegSlocExpCreator
         salc = RngSegSlocExpCreator(desc="RngSegSloc", epochs=None,   c_tv=100, c_magnitude=50, c_mask_completeness=1.0)
+        explainer = STEAttributionExplainer(salc, me)
+
+    elif args.explainer == "slocLS":
+        # SLOC_ls, same settings as the ImageNet/VOC runs (dispatch.get_slocls_sal_creator)
+        from lcpe import MultiCompExpCreator, ZeroBaseline
+        salc = MultiCompExpCreator(
+            desc="SLOC_OLS", mask_groups={"Mix": {32: 500, 56: 500}}, pprob=[None], baselines=[ZeroBaseline()],
+            groups=[dict(desc="AutoOLS", epochs=None, c_magnitude=50, c_tv=100, c_sample=0.5)])
         explainer = STEAttributionExplainer(salc, me)
 
     elif args.explainer == "kshap":

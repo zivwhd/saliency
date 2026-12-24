@@ -249,6 +249,16 @@ def get_repls_sal_creator():
     # SLOC_ls with similarity-repulsive masks (repmask.py); beta=0 is the independent control
     return RepulsiveLSCreator(betas=(0.0, 0.5, 0.9), variants=("feat", "attn"))
 
+def get_slocls_sal_creator():
+    # SLOC_ls as reported in the paper: AutoOLSZrNone_500_56_OLS_s0.5_tv100_mgn50
+    # (the c_magnitude=50 group of get_autols_sal_creator at 0b31495)
+    return MultiCompExpCreator(
+        desc="SLOC_OLS",
+        mask_groups={"Mix": {32: 500, 56: 500}},
+        pprob=[None],
+        baselines=[ZeroBaseline()],
+        groups=[dict(desc="AutoOLS", epochs=None, c_magnitude=50, c_tv=100, c_sample=0.5)])
+
 def get_autols_sal_creator():
     basic = dict(desc="AutoOLS", epochs=None, c_magnitude=100, c_tv=100, c_sample=0.5)
     def modify(**kwargs):
