@@ -100,7 +100,7 @@ def main():
         row["SIC"] = [old_pic["pred_sic"], new_pic["pred_sic"]]
         row["AIC"] = [old_pic["pred_aic"], new_pic["pred_aic"]]
         rows.append(row)
-        print(row["variant"], name, {k: (round(a, 4), round(b, 4)) for k, (a, b) in row.items() if isinstance(row[k], list)}, flush=True)
+        print(row["variant"], name, {k: (round(x[0], 4), round(x[1], 4)) for k, x in row.items() if isinstance(x, list)}, flush=True)
 
     print("\nmax |old - new| per metric:")
     for k in ["IROF", "FTC", "FTE", "SIC", "AIC"]:
