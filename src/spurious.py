@@ -35,6 +35,11 @@ CLASSES = [0, 217, 482, 491, 497, 566, 569, 571, 574, 701,
 SPUR = 0
 N_TRAIN_PER_CLASS = 35
 MEAN, STD = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
+ARCH = "resnet50"            # --arch; vit_small_patch16_224 uses timm's ViT-S (mean/std 0.5, as ModelEnv)
+
+
+def is_vit():
+    return ARCH.startswith("vit")
 TEST_TAG_SIZE = 32
 
 
@@ -153,6 +158,20 @@ def build_resnet():
     return m
 
 
+def build_model():
+    if not is_vit():
+        return build_resnet()
+    import timm
+    return timm.create_model(ARCH, pretrained=True, num_classes=len(CLASSES))
+
+
+def pretrained_model():
+    if not is_vit():
+        return torchvision.models.resnet50(pretrained=True)
+    import timm
+    return timm.create_model(ARCH, pretrained=True)
+
+
 def no_inplace_relu(model):
     for mod in model.modules():
         if isinstance(mod, nn.ReLU):
@@ -162,10 +181,10 @@ def no_inplace_relu(model):
 
 def load_env(path):
     me = ModelEnv.__new__(ModelEnv)
-    me.arch = "resnet50"
+    me.arch = ARCH
     me.shape = (H, W)
     me.device = me.get_device()
-    model = build_resnet()
+    model = build_model()
     model.load_state_dict(torch.load(path, map_location="cpu"))
     me.model = no_inplace_relu(model).eval().to(me.device)
     for p in me.model.parameters():
@@ -191,16 +210,17 @@ def train_stage(args):
     logging.info(f"{len(train)} train / {len(test)} test images")
 
     # sanity: pretrained 1000-way head on the subset (checks the label indexing)
-    pre = torchvision.models.resnet50(pretrained=True).eval().to(dev)
+    pre = pretrained_model().eval().to(dev)
     pp = predict(pre, test_pix).argmax(1)
     logging.info(f"pretrained top-1 on test subset: "
                  f"{float((pp == torch.tensor([i.target for i in test])).float().mean()):.3f}")
     del pre
 
     torch.manual_seed(args.seed)
-    model = build_resnet().to(dev)
-    head = list(model.fc.parameters())
-    body = [p for n, p in model.named_parameters() if not n.startswith("fc.")]
+    model = build_model().to(dev)
+    hname = "head." if is_vit() else "fc."
+    head = [p for n, p in model.named_parameters() if n.startswith(hname)]
+    body = [p for n, p in model.named_parameters() if not n.startswith(hname)]
     opt = torch.optim.SGD([{"params": body, "lr": args.lr * 0.1}, {"params": head, "lr": args.lr}],
                           momentum=0.9, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, args.epochs)
@@ -361,16 +381,20 @@ def gradient_maps(me, inp, cls):
     prob_model = lambda z: F.softmax(me.model(z), 1)[:, cls:cls + 1]
     out["IG_prob"] = IntegratedGradients(prob_model).attribute(x, target=0, baselines=torch.zeros_like(x),
                                                                n_steps=64, internal_batch_size=32).sum(1)[0]
-    out["GBP"] = GuidedBackprop(model).attribute(x, target=0).abs().sum(1)[0]
-    gc = LayerGradCam(model, me.model.layer4[-1]).attribute(x, target=0, relu_attributions=True)
-    out["GradCAM"] = F.interpolate(gc, size=(H, W), mode="bilinear", align_corners=False)[0, 0]
+    if not is_vit():   # CNN-only methods
+        out["GBP"] = GuidedBackprop(model).attribute(x, target=0).abs().sum(1)[0]
+        gc = LayerGradCam(model, me.model.layer4[-1]).attribute(x, target=0, relu_attributions=True)
+        out["GradCAM"] = F.interpolate(gc, size=(H, W), mode="bilinear", align_corners=False)[0, 0]
     return {k: v.detach().float().cpu() for k, v in out.items()}
 
 
 def dix_map(me, inp, cls):
     """DIX (src/dix_cnn.py) on our fine-tuned ResNet-50: dix_cnn builds its own GradModel from the
     pretrained ImageNet weights, so we substitute a GradModel whose layers are those of me.model (same
-    layer split as the standard resnet50 path). Output is min-max normalized: scale-free statistics only."""
+    layer split as the standard resnet50 path). Output is min-max normalized: scale-free statistics only.
+    ViT: the paper's ViT DIX (adaptors_vit), on the fine-tuned weights."""
+    if is_vit():
+        return vit_dimpl_maps(me, inp, cls, ["dix"])["DIX"]
     import dix_cnn
     from salieny_models import GradModel, create_sequential_model_without_top
 
@@ -392,6 +416,33 @@ def dix_map(me, inp, cls):
     finally:
         dix_cnn.GradModel = orig
     return torch.as_tensor(np.asarray(hm)).float()
+
+
+VIT_DIMPL_NAMES = {"dix": "DIX", "gae": "GAE", "t-attr": "T-Attr"}
+
+
+def vit_dimpl_maps(me, inp, cls, methods):
+    """The paper's ViT baselines DIX, GAE and T-Attr (adaptors_vit.DimplVitSaliencyCreator) on the fine-tuned
+    ViT-S: its own ViT implementations (vit_model.ViTmodel / ViT_LRP, timm parameter names) get our weights.
+    T-Attr builds a pretrained ViT_LRP inside; it is swapped for one with our weights while it runs."""
+    from baselines.dix import setup  # noqa: F401  (puts vit_model on the path)
+    from vit_model import ViTmodel, ViT_LRP
+    from adaptors_vit import DimplVitSaliencyCreator
+    assert ARCH == "vit_small_patch16_224", ARCH
+    sd = me.model.state_dict()
+    m = ViTmodel.vit_small_patch16_224(num_classes=len(CLASSES))
+    m.load_state_dict(sd)
+    m = m.eval().to(me.device)
+    lrp = ViT_LRP.vit_small_patch16_224(num_classes=len(CLASSES))
+    lrp.load_state_dict(sd)
+    lrp = lrp.eval().to(me.device)
+    orig = ViT_LRP.vit_small_patch16_224
+    ViT_LRP.vit_small_patch16_224 = lambda pretrained=False, **kw: lrp
+    try:
+        res = DimplVitSaliencyCreator(methods, alt_model=m)(me, inp, cls)
+    finally:
+        ViT_LRP.vit_small_patch16_224 = orig
+    return {VIT_DIMPL_NAMES[k[len("Dimpl_"):]]: torch.as_tensor(v).float().cpu().squeeze() for k, v in res.items()}
 
 
 def region_stats(a, R):
@@ -423,7 +474,7 @@ def explain_stage(args):
         tag += "_amp"
     out_dir = os.path.join(args.out, tag, "images")
     os.makedirs(out_dir, exist_ok=True)
-    coord = Coord(test, os.path.join("progress", "spurious", f"spurious_{tag}_{args.marker}"))
+    coord = Coord(test, os.path.join("progress", "spurious", f"spurious_{tag}_{args.marker}{arch_suffix()}"))
     for info in coord:
         name = info.name
         seed = int(name.split("_")[-1]) if name.split("_")[-1].isdigit() else abs(hash(name)) % (2 ** 31)
@@ -559,7 +610,12 @@ def seg_sloc_maps(me, inp, cls, tuned_p):
     return out
 
 
-BASELINES = ["FG", "AC", "LC", "GIG", "MP", "EP"]
+BASELINES_CNN = ["FG", "AC", "LC", "GIG", "MP", "EP"]
+BASELINES_VIT = ["GIG", "MP", "EP", "GAE", "T-Attr"]   # the paper's ViT baselines (DIX is in explain; no LTX)
+
+
+def baselines():
+    return BASELINES_VIT if is_vit() else BASELINES_CNN
 
 
 def baseline_maps(me, inp, cls):
@@ -570,9 +626,10 @@ def baseline_maps(me, inp, cls):
     from adaptors_gig import IGSaliencyCreator
     from mpert import IEMPertSaliencyCreator
     from extpert import ExtPertSaliencyCreator
-    creators = [("CAM", lambda: CamSaliencyCreator([CMethod.FullGrad, CMethod.AblationCAM, CMethod.LayerCAM]),
-                 {"pgc_FullGrad": "FG", "pgc_AblationCAM": "AC", "pgc_LayerCAM": "LC"}),
-                ("GIG", lambda: IGSaliencyCreator(methods=["GIG"]), None),
+    creators = [] if is_vit() else [
+                ("CAM", lambda: CamSaliencyCreator([CMethod.FullGrad, CMethod.AblationCAM, CMethod.LayerCAM]),
+                 {"pgc_FullGrad": "FG", "pgc_AblationCAM": "AC", "pgc_LayerCAM": "LC"})]
+    creators += [("GIG", lambda: IGSaliencyCreator(methods=["GIG"]), None),
                 ("MP", lambda: IEMPertSaliencyCreator(), None),
                 ("EP", lambda: ExtPertSaliencyCreator(), None)]
     out = {}
@@ -589,6 +646,13 @@ def baseline_maps(me, inp, cls):
                 v = v.sum(0)
             out[keys[k] if keys else name] = v
         logging.info(f"{name}: {time.time() - t:.0f}s")
+    if is_vit():
+        t = time.time()
+        try:
+            out.update(vit_dimpl_maps(me, inp, cls, ["gae", "t-attr"]))
+        except Exception:
+            logging.exception("GAE/T-Attr failed")
+        logging.info(f"GAE/T-Attr: {time.time() - t:.0f}s")
     return out
 
 
@@ -611,7 +675,7 @@ def augment_stage(args):
             "normal": load_env(os.path.join(args.out, "models", "none.pt"))}
     dev = envs["normal"].device
     tr = eval_transform()
-    coord = Coord(test, os.path.join("progress", "spurious", f"augment_{tag}_{args.marker}"))
+    coord = Coord(test, os.path.join("progress", "spurious", f"augment_{tag}_{args.marker}{arch_suffix()}"))
     for info in coord:
         name = info.name
         path = os.path.join(out_dir, f"{name}.pt")
@@ -636,7 +700,7 @@ def augment_stage(args):
                 maps.update(baseline_maps(me, inp, cls))
                 # a method that failed (e.g. out of GPU memory on a GPU share) must not leave the image
                 # marked done without its map: stop, and the image is released for another job
-                missing = [b for b in BASELINES if b not in maps]
+                missing = [b for b in baselines() if b not in maps]
                 if missing:
                     raise RuntimeError(f"{name}: baselines failed: {missing}")
             else:
@@ -666,8 +730,15 @@ def augment_stage(args):
             torch.cuda.empty_cache()
 
 
+def arch_suffix():
+    return "" if ARCH == "resnet50" else f"_{ARCH}"
+
+
 def main():
+    global ARCH, MEAN, STD
     ap = argparse.ArgumentParser()
+    ap.add_argument("--arch", choices=["resnet50", "vit_small_patch16_224"], default="resnet50",
+                    help="model; use a separate --out per arch (models/ and results are not arch-tagged)")
     ap.add_argument("--stage", choices=["train", "explain", "augment", "dose"], required=True)
     ap.add_argument("--signal", choices=["none", "tag", "stripe", "hfstripe"], required=True)
     ap.add_argument("--out", default="spurious_results")
@@ -689,6 +760,9 @@ def main():
                     help="augment stage: which maps to add (baselines = FG, AC, LC, GIG, MP, EP)")
     ap.add_argument("--quick", action="store_true")
     args = ap.parse_args()
+    ARCH = args.arch
+    if is_vit():
+        MEAN, STD = [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]
     logging.basicConfig(format="[%(asctime)-15s %(filename)s:%(lineno)d] %(message)s", level=logging.INFO)
     if args.stage == "train":
         train_stage(args)
