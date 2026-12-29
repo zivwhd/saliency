@@ -423,11 +423,19 @@ def get_creators_old(model_name):
         #return get_creators_vit()
     assert False
 
-def create_sals(model_name, dataset_name, marker="m"):
+def dispatch_creators(sal):
+    """Creators by their dispatch.py names (comma list, e.g. "slocls,autoncomp2"), so the segmentation
+    test runs the same configurations as the faithfulness tables."""
+    import dispatch
+    runs = [getattr(dispatch, f"get_{name}_sal_creator")() for name in sal.split(",")]
+    return runs[0] if len(runs) == 1 else CombSaliencyCreator(runs)
+
+
+def create_sals(model_name, dataset_name, marker="m", sal=None):
     me = ModelEnv(model_name)
     ds = get_dataset(me, dataset_name)
     progress_path = os.path.join("progress", model_name, f"create_{marker}")
-    algo = get_creators(model_name)
+    algo = dispatch_creators(sal) if sal else get_creators(model_name)
 
     for idx, (img, tgt) in enumerate(ds):
         logging.info(f"[{idx}], {img.shape}, {tgt.shape}") ## torch.Size([3, 224, 224]), torch.Size([224, 224])
@@ -589,7 +597,7 @@ def get_args():
     
     parser = argparse.ArgumentParser(description="dispatcher")
     parser.add_argument("--action", choices=["list_images", "create_sals", "scores", "summary", "all"], help="TBD")
-    #parser.add_argument("--sal", choices=creators, default="cpe", help="TBD")
+    parser.add_argument("--sal", default=None, help="comma list of dispatch.py creator names (default: get_creators)")
     parser.add_argument("--marker", default="m1", help="TBD")       
     parser.add_argument("--dataset", default="imagenet", help="TBD")       
     parser.add_argument("--selection", choices=["rsample3", "rsample10", "rsample100", "rsample1000", "rsample10K", "rsample5K", "show", "abl"], default="rsample3", help="TBD")       
@@ -608,7 +616,7 @@ if __name__ == '__main__':
     model_name = args.model
     dataset_name = args.dataset
     if args.action == 'create_sals':
-        create_sals(model_name, dataset_name, marker=args.marker)
+        create_sals(model_name, dataset_name, marker=args.marker, sal=args.sal)
     if args.action == 'scores':
         create_scores(model_name, dataset_name, marker=args.marker)
 
