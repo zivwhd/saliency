@@ -356,7 +356,13 @@ def create_scores(me, result_paths, images, update=True, extended=False, equant=
 
         img, inp = me.get_image_ext(info.path)
         sal_dict = {variant : torch.load(path).float()}
-        scores_dict = get_sal_scores(me, inp, img, info, sal_dict, extended=extended, equant=equant, vquant=vquant)
+        try:
+            scores_dict = get_sal_scores(me, inp, img, info, sal_dict, extended=extended, equant=equant, vquant=vquant)
+        except (AssertionError, ValueError):
+            # e.g. an all-zero map (quantus assertion) or NaN in the map (pearson): skip the image,
+            # it is marked done without scores and left out of the means
+            logging.exception(f"skipping {path}: scoring failed")
+            continue
         save_scores(scores_dict, me.arch, image_name, update=update, extended=extended, equant=equant, vquant=vquant)
 
 
